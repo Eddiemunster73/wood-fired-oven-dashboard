@@ -104,23 +104,31 @@ const ADAPTERS = {
     async fetchMonthly(env, h, q) {
       const info = await xeroTenant(h);
       await h.getValidAccessToken();
+      const tz = q.tz || 'Australia/Sydney';
+      const cur = currentMonthInTz(tz);
       const months = monthList(q.fromMonth, q.toMonth);
-      const jobs = months.map((mo) => async () => {
-        const [y, m] = mo.split('-').map(Number);
-        const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
-        const from = mo + '-01';
-        const to = mo + '-' + String(last).padStart(2, '0');
-        try { return await xeroProfitAndLoss(h, info.tenantId, from, to); }
-        catch (e) { return null; }
-      });
-      const results = await runPool(jobs, 4);
-      const out = { months, revenue: [], cogs: [], wagesSuper: [], overheads: [] };
-      results.forEach((r) => {
+      let budget = 12;
+      const out = { months: months, revenue: [], cogs: [], wagesSuper: [], overheads: [] };
+      for (const mo of months) {
+        let r = null;
+        const key = 'trendcache:acc:' + mo;
+        const final = mo < cur;
+        if (final) {
+          const c = await env.TOKENS.get(key);
+          if (c !== null) { try { r = JSON.parse(c); } catch (e) { r = null; } }
+        }
+        if (r === null && budget > 0) {
+          const [y, m] = mo.split('-').map(Number);
+          const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+          try { r = await xeroProfitAndLoss(h, info.tenantId, mo + '-01', mo + '-' + String(last).padStart(2, '0')); } catch (e) { r = null; }
+          budget--;
+          if (r !== null && final) { try { await env.TOKENS.put(key, JSON.stringify(r)); } catch (e) {} }
+        }
         out.revenue.push(r ? r.revenue : null);
         out.cogs.push(r ? r.cogs : null);
         out.wagesSuper.push(r ? r.wagesSuper : null);
         out.overheads.push(r ? r.overheads : null);
-      });
+      }
       return out;
     }
   },
@@ -154,25 +162,37 @@ const ADAPTERS = {
     },
     async fetchRange(env, h, q) {
       if (!env.POS_API_TOKEN) { const e = new Error('no token'); e.status = 401; throw e; }
-      const ids = (await squareLocations(env, h)).map((l) => l.id);
+      const ids = await squareLocationIds(env, h);
       const w = squareWindow(q.from, squareAddDays(q.to, 1), q.rollover || 0, q.tz || 'Australia/Sydney');
       return { count: await squareCount(env, h, ids, w.startISO, w.endISO) };
     },
     async fetchMonthly(env, h, q) {
       if (!env.POS_API_TOKEN) { const e = new Error('no token'); e.status = 401; throw e; }
-      const ids = (await squareLocations(env, h)).map((l) => l.id);
+      const ids = await squareLocationIds(env, h);
       const tz = q.tz || 'Australia/Sydney';
       const roll = q.rollover || 0;
+      const cur = currentMonthInTz(tz);
       const months = monthList(q.fromMonth, q.toMonth);
-      const jobs = months.map((mo) => async () => {
-        const start = mo + '-01';
-        const [y, m] = mo.split('-').map(Number);
-        const nextMonth = (m === 12) ? (y + 1) + '-01-01' : y + '-' + String(m + 1).padStart(2, '0') + '-01';
-        const w = squareWindow(start, nextMonth, roll, tz);
-        try { return await squareCount(env, h, ids, w.startISO, w.endISO); }
-        catch (e) { return null; }
-      });
-      const counts = await runPool(jobs, 4);
+      let budget = 4;
+      const counts = [];
+      for (const mo of months) {
+        let val = null;
+        const key = 'trendcache:pos:' + mo;
+        const final = mo < cur;
+        if (final) {
+          const c = await env.TOKENS.get(key);
+          if (c !== null) { const n = parseInt(c, 10); if (!isNaN(n)) val = n; }
+        }
+        if (val === null && budget > 0) {
+          const [y, m] = mo.split('-').map(Number);
+          const nextMonth = (m === 12) ? ((y + 1) + '-01-01') : (y + '-' + String(m + 1).padStart(2, '0') + '-01');
+          const w = squareWindow(mo + '-01', nextMonth, roll, tz);
+          try { val = await squareCount(env, h, ids, w.startISO, w.endISO); } catch (e) { val = null; }
+          budget--;
+          if (val !== null && final) { try { await env.TOKENS.put(key, String(val)); } catch (e) {} }
+        }
+        counts.push(val);
+      }
       return { months: months, count: counts };
     }
   },
@@ -282,6 +302,19 @@ async function squareLocations(env, h) {
   const locs = (data && data.locations) || [];
   return locs.filter((l) => !l.status || l.status === 'ACTIVE');
 }
+async function squareLocationIds(env, h) {
+  const cached = await env.TOKENS.get('pos:locationids');
+  if (cached) { try { const a = JSON.parse(cached); if (Array.isArray(a) && a.length) return a; } catch (e) {} }
+  const ids = (await squareLocations(env, h)).map((l) => l.id);
+  try { await env.TOKENS.put('pos:locationids', JSON.stringify(ids), { expirationTtl: 86400 }); } catch (e) {}
+  return ids;
+}
+function currentMonthInTz(tz) {
+  const dtf = new Intl.DateTimeFormat('en-US', { timeZone: tz, year: 'numeric', month: '2-digit' });
+  const m = {};
+  for (const p of dtf.formatToParts(new Date())) m[p.type] = p.value;
+  return m.year + '-' + m.month;
+}
 async function squareCount(env, h, locationIds, startISO, endISO) {
   if (!locationIds.length) return 0;
   let count = 0, cursor = null, pages = 0;
@@ -289,18 +322,19 @@ async function squareCount(env, h, locationIds, startISO, endISO) {
     const body = {
       location_ids: locationIds,
       query: {
-        filter: {
-          state_filter: { states: ['COMPLETED'] },
-          date_time_filter: { closed_at: { start_at: startISO, end_at: endISO } }
-        },
+        filter: { state_filter: { states: ['COMPLETED'] }, date_time_filter: { closed_at: { start_at: startISO, end_at: endISO } } },
         sort: { sort_field: 'CLOSED_AT', sort_order: 'ASC' }
       },
-      limit: 500,
-      return_entries: true
+      limit: 500
     };
     if (cursor) body.cursor = cursor;
     const data = await h.fetchJson(SQUARE_BASE + '/v2/orders/search', { method: 'POST', headers: squareHeaders(env), body: JSON.stringify(body) });
-    count += ((data && data.order_entries) || []).length;
+    const orders = (data && data.orders) || [];
+    for (const o of orders) {
+      const amt = (o && o.total_money && typeof o.total_money.amount === 'number') ? o.total_money.amount : 0;
+      const src = (o && o.source && o.source.name) ? String(o.source.name) : '';
+      if (amt > 0 && !/invoice/i.test(src)) count++;
+    }
     cursor = (data && data.cursor) || null;
     pages++;
   } while (cursor && pages < 200);
