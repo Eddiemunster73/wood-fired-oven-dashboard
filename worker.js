@@ -168,7 +168,7 @@ const ADAPTERS = {
 
 
 /* ---------------- Xero (accounting) helpers ---------------- */
-const XERO_WAGE_RE = /wages|salaries|superannuation|super|payroll|annual leave|long service|workcover/i;
+const XERO_WAGE_RE = /wages|salaries|superannuation|super|payroll|annual leave|long service/i;
 function xeroNum(v) {
   if (v == null) return 0;
   let str = String(v).trim();
