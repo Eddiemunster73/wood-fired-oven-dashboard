@@ -333,7 +333,7 @@ async function squareCount(env, h, locationIds, startISO, endISO) {
     for (const o of orders) {
       const amt = (o && o.total_money && typeof o.total_money.amount === 'number') ? o.total_money.amount : 0;
       const src = (o && o.source && o.source.name) ? String(o.source.name) : '';
-      if (amt > 0 && !/invoice/i.test(src)) count++;
+      if (!/invoice/i.test(src)) count++;
     }
     cursor = (data && data.cursor) || null;
     pages++;
