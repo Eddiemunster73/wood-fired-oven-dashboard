@@ -139,12 +139,42 @@ const ADAPTERS = {
      connect.squareupsandbox.com.
   */
   pos: {
-    configured: false,
-    auth: null,
+    configured: true,
+    auth: 'token',
     oauth: {},
-    async status(env, h) { return { connected: false }; },
-    async fetchRange(env, h, q) { throw new NotConfigured('pos'); },
-    async fetchMonthly(env, h, q) { throw new NotConfigured('pos'); }
+    async status(env, h) {
+      if (!env.POS_API_TOKEN) return { connected: false };
+      try {
+        const locs = await squareLocations(env, h);
+        if (!locs.length) return { connected: true, org: 'Square', sandbox: false };
+        const biz = locs[0].business_name || locs[0].name || 'Square';
+        const org = biz + (locs.length > 1 ? ' (' + locs.length + ' locations)' : '');
+        return { connected: true, org: org, sandbox: false };
+      } catch (e) { return { connected: false }; }
+    },
+    async fetchRange(env, h, q) {
+      if (!env.POS_API_TOKEN) { const e = new Error('no token'); e.status = 401; throw e; }
+      const ids = (await squareLocations(env, h)).map((l) => l.id);
+      const w = squareWindow(q.from, squareAddDays(q.to, 1), q.rollover || 0, q.tz || 'Australia/Sydney');
+      return { count: await squareCount(env, h, ids, w.startISO, w.endISO) };
+    },
+    async fetchMonthly(env, h, q) {
+      if (!env.POS_API_TOKEN) { const e = new Error('no token'); e.status = 401; throw e; }
+      const ids = (await squareLocations(env, h)).map((l) => l.id);
+      const tz = q.tz || 'Australia/Sydney';
+      const roll = q.rollover || 0;
+      const months = monthList(q.fromMonth, q.toMonth);
+      const jobs = months.map((mo) => async () => {
+        const start = mo + '-01';
+        const [y, m] = mo.split('-').map(Number);
+        const nextMonth = (m === 12) ? (y + 1) + '-01-01' : y + '-' + String(m + 1).padStart(2, '0') + '-01';
+        const w = squareWindow(start, nextMonth, roll, tz);
+        try { return await squareCount(env, h, ids, w.startISO, w.endISO); }
+        catch (e) { return null; }
+      });
+      const counts = await runPool(jobs, 4);
+      return { months: months, count: counts };
+    }
   },
 
   /* >>> ADAPTER 3: ROSTERING (optional - only if the owner has one)
@@ -240,6 +270,68 @@ async function runPool(jobs, size) {
   async function worker() { while (idx < jobs.length) { const k = idx++; results[k] = await jobs[k](); } }
   await Promise.all(Array.from({ length: n }, worker));
   return results;
+}
+
+/* ---------------- Square (POS) helpers ---------------- */
+const SQUARE_BASE = 'https://connect.squareup.com';
+function squareHeaders(env) {
+  return { Authorization: 'Bearer ' + env.POS_API_TOKEN, 'Content-Type': 'application/json', Accept: 'application/json' };
+}
+async function squareLocations(env, h) {
+  const data = await h.fetchJson(SQUARE_BASE + '/v2/locations', { headers: squareHeaders(env) });
+  const locs = (data && data.locations) || [];
+  return locs.filter((l) => !l.status || l.status === 'ACTIVE');
+}
+async function squareCount(env, h, locationIds, startISO, endISO) {
+  if (!locationIds.length) return 0;
+  let count = 0, cursor = null, pages = 0;
+  do {
+    const body = {
+      location_ids: locationIds,
+      query: {
+        filter: {
+          state_filter: { states: ['COMPLETED'] },
+          date_time_filter: { closed_at: { start_at: startISO, end_at: endISO } }
+        },
+        sort: { sort_field: 'CLOSED_AT', sort_order: 'ASC' }
+      },
+      limit: 500,
+      return_entries: true
+    };
+    if (cursor) body.cursor = cursor;
+    const data = await h.fetchJson(SQUARE_BASE + '/v2/orders/search', { method: 'POST', headers: squareHeaders(env), body: JSON.stringify(body) });
+    count += ((data && data.order_entries) || []).length;
+    cursor = (data && data.cursor) || null;
+    pages++;
+  } while (cursor && pages < 200);
+  return count;
+}
+function squareAddDays(dateStr, n) {
+  const d = new Date(dateStr + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+function squareTzOffsetMs(tz, utcMs) {
+  const dtf = new Intl.DateTimeFormat('en-US', { timeZone: tz, hour12: false, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const map = {};
+  for (const p of dtf.formatToParts(new Date(utcMs))) map[p.type] = p.value;
+  const hh = map.hour === '24' ? 0 : parseInt(map.hour, 10);
+  const asUTC = Date.UTC(+map.year, +map.month - 1, +map.day, hh, +map.minute, +map.second);
+  return asUTC - utcMs;
+}
+function squareLocalToUtc(dateStr, hour, tz) {
+  const [Y, M, D] = dateStr.split('-').map(Number);
+  const guess = Date.UTC(Y, M - 1, D, hour, 0, 0);
+  let off = squareTzOffsetMs(tz, guess);
+  let utc = guess - off;
+  const off2 = squareTzOffsetMs(tz, utc);
+  if (off2 !== off) utc = guess - off2;
+  return utc;
+}
+function squareWindow(fromDate, toDateExclusive, rollover, tz) {
+  const start = squareLocalToUtc(fromDate, rollover, tz);
+  const end = squareLocalToUtc(toDateExclusive, rollover, tz);
+  return { startISO: new Date(start).toISOString(), endISO: new Date(end).toISOString() };
 }
 
 /* ============================================================================
