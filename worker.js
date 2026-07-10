@@ -79,22 +79,50 @@ const ADAPTERS = {
      'Demo Company'. Secrets: ACCOUNTING_CLIENT_ID, ACCOUNTING_CLIENT_SECRET.
   */
   accounting: {
-    configured: false,
-    auth: null, /* 'oauth' | 'token' */
+    configured: true,
+    auth: 'oauth',
     oauth: {
-      /* Example (Xero) - fill these when you wire the adapter:
-         authorizeUrl: 'https://login.xero.com/identity/connect/authorize',
-         tokenUrl: 'https://identity.xero.com/connect/token',
-         scopes: 'offline_access accounting.reports.profitandloss.read',
-         clientIdSecret: 'ACCOUNTING_CLIENT_ID',
-         clientSecretSecret: 'ACCOUNTING_CLIENT_SECRET',
-         tokenAuth: 'basic'   // Xero's token endpoint wants HTTP Basic client auth
-                              // (client_secret_basic). Use 'post' only for providers
-                              // that expect client_id/secret in the form body. */
+      authorizeUrl: 'https://login.xero.com/identity/connect/authorize',
+      tokenUrl: 'https://identity.xero.com/connect/token',
+      scopes: 'offline_access accounting.reports.profitandloss.read',
+      clientIdSecret: 'ACCOUNTING_CLIENT_ID',
+      clientSecretSecret: 'ACCOUNTING_CLIENT_SECRET',
+      tokenAuth: 'basic'
     },
-    async status(env, h) { return { connected: false }; },
-    async fetchRange(env, h, q) { throw new NotConfigured('accounting'); },
-    async fetchMonthly(env, h, q) { throw new NotConfigured('accounting'); }
+    async status(env, h) {
+      const tok = await h.getTokens();
+      if (!tok || !tok.access_token) return { connected: false };
+      try {
+        const info = await xeroTenant(h);
+        return { connected: true, org: info.org, sandbox: !!info.sandbox };
+      } catch (e) { return { connected: false }; }
+    },
+    async fetchRange(env, h, q) {
+      const info = await xeroTenant(h);
+      return await xeroProfitAndLoss(h, info.tenantId, q.from, q.to);
+    },
+    async fetchMonthly(env, h, q) {
+      const info = await xeroTenant(h);
+      await h.getValidAccessToken();
+      const months = monthList(q.fromMonth, q.toMonth);
+      const jobs = months.map((mo) => async () => {
+        const [y, m] = mo.split('-').map(Number);
+        const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+        const from = mo + '-01';
+        const to = mo + '-' + String(last).padStart(2, '0');
+        try { return await xeroProfitAndLoss(h, info.tenantId, from, to); }
+        catch (e) { return null; }
+      });
+      const results = await runPool(jobs, 4);
+      const out = { months, revenue: [], cogs: [], wagesSuper: [], overheads: [] };
+      results.forEach((r) => {
+        out.revenue.push(r ? r.revenue : null);
+        out.cogs.push(r ? r.cogs : null);
+        out.wagesSuper.push(r ? r.wagesSuper : null);
+        out.overheads.push(r ? r.overheads : null);
+      });
+      return out;
+    }
   },
 
   /* >>> ADAPTER 2: POS
@@ -137,6 +165,82 @@ const ADAPTERS = {
     async fetchMonthly(env, h, q) { return { months: [], cost: [] }; }
   }
 };
+
+
+/* ---------------- Xero (accounting) helpers ---------------- */
+const XERO_WAGE_RE = /wages|salaries|superannuation|super|payroll|annual leave|long service|workcover/i;
+function xeroNum(v) {
+  if (v == null) return 0;
+  let str = String(v).trim();
+  if (!str) return 0;
+  let neg = false;
+  if (/^\(.*\)$/.test(str)) { neg = true; str = str.slice(1, -1); }
+  str = str.replace(/[,$\s]/g, '');
+  const n = parseFloat(str);
+  if (!isFinite(n)) return 0;
+  return neg ? -n : n;
+}
+function xeroCell(row, i) {
+  const c = row && row.Cells;
+  if (!c || !c.length) return '';
+  const cell = i < 0 ? c[c.length - 1] : c[i];
+  return cell && cell.Value != null ? cell.Value : '';
+}
+function xeroSectionTotal(secRows) {
+  for (const r of secRows) if (r.RowType === 'SummaryRow') return xeroNum(xeroCell(r, -1));
+  let t = 0;
+  for (const r of secRows) if (r.RowType === 'Row') t += xeroNum(xeroCell(r, -1));
+  return t;
+}
+function xeroParsePL(report) {
+  const rep = report && report.Reports && report.Reports[0];
+  const rows = (rep && rep.Rows) || [];
+  let revenue = 0, cogs = 0, opex = 0, wagesSuper = 0;
+  for (const sec of rows) {
+    if (sec.RowType !== 'Section') continue;
+    const title = String(sec.Title || '').toLowerCase();
+    const secRows = sec.Rows || [];
+    if (/cost of (sales|goods)/.test(title)) {
+      cogs += xeroSectionTotal(secRows);
+    } else if (/(income|revenue)/.test(title) && !/other/.test(title)) {
+      revenue += xeroSectionTotal(secRows);
+    } else if (/expenses/.test(title) && !/cost of/.test(title)) {
+      opex += xeroSectionTotal(secRows);
+      for (const r of secRows) {
+        if (r.RowType === 'Row' && XERO_WAGE_RE.test(String(xeroCell(r, 0)))) {
+          wagesSuper += xeroNum(xeroCell(r, -1));
+        }
+      }
+    }
+  }
+  const r2 = (x) => Math.round((x + Number.EPSILON) * 100) / 100;
+  return { revenue: r2(revenue), cogs: r2(cogs), wagesSuper: r2(wagesSuper), overheads: r2(opex - wagesSuper) };
+}
+async function xeroTenant(h) {
+  const tok = (await h.getTokens()) || {};
+  if (tok.tenantId) return tok;
+  const conns = await h.fetchJson('https://api.xero.com/connections', { headers: { Accept: 'application/json' } });
+  if (!Array.isArray(conns) || !conns.length) { const e = new Error('no org'); e.status = 401; throw e; }
+  const pick = conns.find((c) => !/demo company/i.test(c.tenantName || '')) || conns[0];
+  tok.tenantId = pick.tenantId;
+  tok.org = pick.tenantName || '';
+  tok.sandbox = /demo company/i.test(tok.org);
+  await h.saveTokens(tok);
+  return tok;
+}
+async function xeroProfitAndLoss(h, tenantId, from, to) {
+  const url = 'https://api.xero.com/api.xro/2.0/Reports/ProfitAndLoss?fromDate=' + from + '&toDate=' + to;
+  const rep = await h.fetchJson(url, { headers: { 'Xero-Tenant-Id': tenantId, Accept: 'application/json' } });
+  return xeroParsePL(rep);
+}
+async function runPool(jobs, size) {
+  const results = new Array(jobs.length);
+  let idx = 0;
+  const n = Math.min(size || 4, jobs.length) || 1;
+  async function worker() { while (idx < jobs.length) { const k = idx++; results[k] = await jobs[k](); } }
+  await Promise.all(Array.from({ length: n }, worker));
+  return results;
+}
 
 /* ============================================================================
    Everything below is the shell. You should rarely need to edit it.
