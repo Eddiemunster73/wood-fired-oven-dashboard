@@ -107,28 +107,28 @@ const ADAPTERS = {
       const tz = q.tz || 'Australia/Sydney';
       const cur = currentMonthInTz(tz);
       const months = monthList(q.fromMonth, q.toMonth);
-      let budget = 8;
-      const out = { months: months, revenue: [], cogs: [], wagesSuper: [], overheads: [] };
-      for (const mo of months) {
-        let r = null;
+      const jobs = months.map((mo) => async () => {
         const key = 'trendcache:acc:' + mo;
         const final = mo < cur;
         if (final) {
           const c = await env.TOKENS.get(key);
-          if (c !== null) { try { r = JSON.parse(c); } catch (e) { r = null; } }
+          if (c !== null) { try { return JSON.parse(c); } catch (e) {} }
         }
-        if (r === null && budget > 0) {
-          const [y, m] = mo.split('-').map(Number);
-          const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
-          try { r = await xeroProfitAndLoss(h, info.tenantId, mo + '-01', mo + '-' + String(last).padStart(2, '0')); } catch (e) { r = null; }
-          budget--;
-          if (r !== null && final) { try { await env.TOKENS.put(key, JSON.stringify(r)); } catch (e) {} }
-        }
+        const [y, m] = mo.split('-').map(Number);
+        const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+        let r = null;
+        try { r = await xeroProfitAndLoss(h, info.tenantId, mo + '-01', mo + '-' + String(last).padStart(2, '0')); } catch (e) { r = null; }
+        if (r !== null && final) { try { await env.TOKENS.put(key, JSON.stringify(r)); } catch (e) {} }
+        return r;
+      });
+      const results = await runPool(jobs, 5);
+      const out = { months: months, revenue: [], cogs: [], wagesSuper: [], overheads: [] };
+      results.forEach((r) => {
         out.revenue.push(r ? r.revenue : null);
         out.cogs.push(r ? r.cogs : null);
         out.wagesSuper.push(r ? r.wagesSuper : null);
         out.overheads.push(r ? r.overheads : null);
-      }
+      });
       return out;
     }
   },
@@ -163,8 +163,32 @@ const ADAPTERS = {
     async fetchRange(env, h, q) {
       if (!env.POS_API_TOKEN) { const e = new Error('no token'); e.status = 401; throw e; }
       const ids = await squareLocationIds(env, h);
-      const w = squareWindow(q.from, squareAddDays(q.to, 1), q.rollover || 0, q.tz || 'Australia/Sydney');
-      return { count: await squareCount(env, h, ids, w.startISO, w.endISO) };
+      const tz = q.tz || 'Australia/Sydney';
+      const roll = q.rollover || 0;
+      const cur = currentMonthInTz(tz);
+      const segs = [];
+      let mo = q.from.slice(0, 7);
+      const endMo = q.to.slice(0, 7);
+      while (mo <= endMo) {
+        const [y, m] = mo.split('-').map(Number);
+        const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+        const mStart = mo + '-01';
+        const mEnd = mo + '-' + String(lastDay).padStart(2, '0');
+        const segStart = q.from > mStart ? q.from : mStart;
+        const segEnd = q.to < mEnd ? q.to : mEnd;
+        if (segStart === mStart && segEnd === mEnd && mo < cur) segs.push({ full: mo });
+        else segs.push({ segStart: segStart, segEnd: segEnd });
+        mo = (m === 12) ? ((y + 1) + '-01') : (y + '-' + String(m + 1).padStart(2, '0'));
+      }
+      const jobs = segs.map((sg) => async () => {
+        if (sg.full) return await posMonthCount(env, h, ids, sg.full, roll, tz);
+        const w = squareWindow(sg.segStart, squareAddDays(sg.segEnd, 1), roll, tz);
+        return await squareCount(env, h, ids, w.startISO, w.endISO);
+      });
+      const parts = await runPool(jobs, 5);
+      let total = 0;
+      for (const pv of parts) total += (pv || 0);
+      return { count: total };
     },
     async fetchMonthly(env, h, q) {
       if (!env.POS_API_TOKEN) { const e = new Error('no token'); e.status = 401; throw e; }
@@ -173,26 +197,16 @@ const ADAPTERS = {
       const roll = q.rollover || 0;
       const cur = currentMonthInTz(tz);
       const months = monthList(q.fromMonth, q.toMonth);
-      let budget = 2;
-      const counts = [];
-      for (const mo of months) {
-        let val = null;
-        const key = 'trendcache:pos:' + mo;
-        const final = mo < cur;
-        if (final) {
-          const c = await env.TOKENS.get(key);
-          if (c !== null) { const n = parseInt(c, 10); if (!isNaN(n)) val = n; }
-        }
-        if (val === null && budget > 0) {
+      const jobs = months.map((mo) => async () => {
+        try {
+          if (mo < cur) return await posMonthCount(env, h, ids, mo, roll, tz);
           const [y, m] = mo.split('-').map(Number);
           const nextMonth = (m === 12) ? ((y + 1) + '-01-01') : (y + '-' + String(m + 1).padStart(2, '0') + '-01');
           const w = squareWindow(mo + '-01', nextMonth, roll, tz);
-          try { val = await squareCount(env, h, ids, w.startISO, w.endISO); } catch (e) { val = null; }
-          budget--;
-          if (val !== null && final) { try { await env.TOKENS.put(key, String(val)); } catch (e) {} }
-        }
-        counts.push(val);
-      }
+          return await squareCount(env, h, ids, w.startISO, w.endISO);
+        } catch (e) { return null; }
+      });
+      const counts = await runPool(jobs, 5);
       return { months: months, count: counts };
     }
   },
@@ -368,6 +382,17 @@ async function squareLaborCost(env, h, locationIds, startISO, endISO) {
     pages++;
   } while (cursor && pages < 100);
   return Math.round(cents) / 100;
+}
+async function posMonthCount(env, h, ids, mo, roll, tz) {
+  const key = 'trendcache:pos:' + mo;
+  const c = await env.TOKENS.get(key);
+  if (c !== null) { const n = parseInt(c, 10); if (!isNaN(n)) return n; }
+  const [y, m] = mo.split('-').map(Number);
+  const nextMonth = (m === 12) ? ((y + 1) + '-01-01') : (y + '-' + String(m + 1).padStart(2, '0') + '-01');
+  const w = squareWindow(mo + '-01', nextMonth, roll, tz);
+  const val = await squareCount(env, h, ids, w.startISO, w.endISO);
+  try { await env.TOKENS.put(key, String(val)); } catch (e) {}
+  return val;
 }
 function squareAddDays(dateStr, n) {
   const d = new Date(dateStr + 'T00:00:00Z');
