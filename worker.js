@@ -331,9 +331,7 @@ async function squareCount(env, h, locationIds, startISO, endISO) {
     const data = await h.fetchJson(SQUARE_BASE + '/v2/orders/search', { method: 'POST', headers: squareHeaders(env), body: JSON.stringify(body) });
     const orders = (data && data.orders) || [];
     for (const o of orders) {
-      const amt = (o && o.total_money && typeof o.total_money.amount === 'number') ? o.total_money.amount : 0;
-      const src = (o && o.source && o.source.name) ? String(o.source.name) : '';
-      if (!/invoice/i.test(src)) count++;
+      count++; // completed transaction; voids/cancels excluded by state filter, refunds never reduce it
     }
     cursor = (data && data.cursor) || null;
     pages++;
