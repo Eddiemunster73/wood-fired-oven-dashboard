@@ -107,7 +107,7 @@ const ADAPTERS = {
       const tz = q.tz || 'Australia/Sydney';
       const cur = currentMonthInTz(tz);
       const months = monthList(q.fromMonth, q.toMonth);
-      let budget = 12;
+      let budget = 8;
       const out = { months: months, revenue: [], cogs: [], wagesSuper: [], overheads: [] };
       for (const mo of months) {
         let r = null;
@@ -173,7 +173,7 @@ const ADAPTERS = {
       const roll = q.rollover || 0;
       const cur = currentMonthInTz(tz);
       const months = monthList(q.fromMonth, q.toMonth);
-      let budget = 4;
+      let budget = 2;
       const counts = [];
       for (const mo of months) {
         let val = null;
