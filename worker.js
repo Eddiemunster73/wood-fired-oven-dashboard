@@ -207,11 +207,22 @@ const ADAPTERS = {
      Example (Deputy): pasted permanent token (secret ROSTERING_API_TOKEN).
   */
   rostering: {
-    configured: false,
-    auth: null,
+    configured: true,
+    auth: 'token',
     oauth: {},
-    async status(env, h) { return { connected: false }; },
-    async fetchRange(env, h, q) { throw new NotConfigured('rostering'); },
+    async status(env, h) {
+      if (!env.POS_API_TOKEN) return { connected: false };
+      try {
+        const ids = await squareLocationIds(env, h);
+        return { connected: true, org: 'Square rostering' + (ids.length > 1 ? ' (' + ids.length + ' locations)' : ''), sandbox: false };
+      } catch (e) { return { connected: false }; }
+    },
+    async fetchRange(env, h, q) {
+      if (!env.POS_API_TOKEN) { const e = new Error('no token'); e.status = 401; throw e; }
+      const ids = await squareLocationIds(env, h);
+      const w = squareWindow(q.from, squareAddDays(q.to, 1), q.rollover || 0, q.tz || 'Australia/Sydney');
+      return { cost: await squareLaborCost(env, h, ids, w.startISO, w.endISO) };
+    },
     async fetchMonthly(env, h, q) { return { months: [], cost: [] }; }
   }
 };
@@ -337,6 +348,26 @@ async function squareCount(env, h, locationIds, startISO, endISO) {
     pages++;
   } while (cursor && pages < 200);
   return count;
+}
+async function squareLaborCost(env, h, locationIds, startISO, endISO) {
+  if (!locationIds.length) return 0;
+  let cents = 0, cursor = null, pages = 0;
+  do {
+    const body = { query: { filter: { location_ids: locationIds, start: { start_at: startISO, end_at: endISO } } }, limit: 200 };
+    if (cursor) body.cursor = cursor;
+    const data = await h.fetchJson(SQUARE_BASE + '/v2/labor/shifts/search', { method: 'POST', headers: squareHeaders(env), body: JSON.stringify(body) });
+    const shifts = (data && data.shifts) || [];
+    for (const sh of shifts) {
+      if (!sh || !sh.start_at || !sh.end_at) continue;
+      const hrs = (new Date(sh.end_at).getTime() - new Date(sh.start_at).getTime()) / 3600000;
+      if (!(hrs > 0)) continue;
+      const rate = (sh.wage && sh.wage.hourly_rate && typeof sh.wage.hourly_rate.amount === 'number') ? sh.wage.hourly_rate.amount : 0;
+      cents += hrs * rate;
+    }
+    cursor = (data && data.cursor) || null;
+    pages++;
+  } while (cursor && pages < 100);
+  return Math.round(cents) / 100;
 }
 function squareAddDays(dateStr, n) {
   const d = new Date(dateStr + 'T00:00:00Z');
